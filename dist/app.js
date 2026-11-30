@@ -48,8 +48,69 @@ function clearAnalysis(message) {
   $('save').disabled = true;
 }
 
+let marketTimer;
+const refreshMs = 5000;
+
+async function exchangeBars(symbol, limit) {
+  const params = new URLSearchParams({ symbol, interval: tf, limit });
+  const response = await fetch('https://fapi.binance.com/fapi/v1/klines?' + params, {
+    cache: 'no-store', signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    const error = new Error(detail.msg || 'Exchange returned ' + response.status);
+    error.status = response.status;
+    throw error;
+  }
+  const rows = await response.json();
+  if (!Array.isArray(rows) || !rows.length) throw Error('No contract candles available');
+  return rows.map(r => {
+    const bar = { t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] };
+    if (!Object.values(bar).every(Number.isFinite) || bar.l <= 0) throw Error('Invalid contract candle');
+    return bar;
+  });
+}
+
+async function refreshMarket(symbol, token, failures = 0) {
+  let delay = refreshMs;
+  try {
+    let rows = await exchangeBars(symbol, analysis ? 3 : 500);
+    if (token !== request) return;
+    const previous = candles.at(-1)?.t;
+    if (analysis && rows[0].t > previous) rows = await exchangeBars(symbol, 500);
+    if (token !== request) return;
+    const history = analysis ? candles.filter(c => c.t < rows[0].t) : [];
+    candles = history.concat(rows).slice(-500);
+    if (candles.length < 60) throw Error('At least 60 candles are needed for analysis');
+    const [htfFactor, htfLabel] = htfMap[tf];
+    analysis = analyzeCandles(candles, { htfFactor, htfLabel });
+    render();
+    $('sourceBadge').textContent = '● LIVE FUTURES';
+    $('chartMeta').textContent = tf.toUpperCase() + ' · Forming candle · UTC';
+    $('message').textContent = 'Binance futures updated ' + new Date().toLocaleTimeString() + '. Price and signals refresh every 5 seconds. Signals can change until the candle closes.';
+    if (previous !== candles.at(-1).t || !backtest) {
+      backtest = walkForward(candles.slice(0, -1));
+      renderBacktest();
+    }
+    failures = 0;
+  } catch (error) {
+    if (token !== request) return;
+    const permanent = [400, 403, 451].includes(error.status);
+    failures++;
+    delay = Math.min(60000, refreshMs * 2 ** Math.min(failures, 4));
+    if ([418, 429].includes(error.status)) delay = Math.max(delay, 60000);
+    $('sourceBadge').textContent = analysis ? 'STALE DATA' : 'FEED UNAVAILABLE';
+    $('save').disabled = true;
+    $('message').textContent = error.message + (permanent ? '. Check the contract or choose another data source.' : '. Retrying in ' + delay / 1000 + ' seconds.');
+    if (permanent) return;
+  }
+  if (token === request) marketTimer = setTimeout(() => refreshMarket(symbol, token, failures), delay);
+}
+
 async function load() {
   const token = ++request;
+  clearTimeout(marketTimer);
+  candles = [];
   $('analyze').disabled = true; $('analyze').textContent = 'Analyzing…';
   clearAnalysis('Loading contract analysis…');
   try {
@@ -58,17 +119,10 @@ async function load() {
     $('contract').value = symbol;
     if (source !== 'csv' && !/^[A-Z0-9]{2,30}USDT$/.test(symbol)) throw Error('Enter a USDT futures symbol, for example SOLUSDT or ETCUSDT');
     if (source === 'demo' && !sampleBases[symbol]) throw Error(`Sample data exists only for ${Object.keys(sampleBases).join(', ')}. Choose Binance futures for other symbols`);
+    $('lastPrice').previousElementSibling.textContent = source === 'live' ? 'LATEST CONTRACT PRICE' : 'LAST CLOSED PRICE';
     if (source === 'live') {
-      const response = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=500`, { signal: AbortSignal.timeout(15000) });
-      const rows = await response.json();
-      if (!response.ok) {
-        if (rows.code === -1121) throw Error(`Contract ${symbol} was not found on Binance USDT futures. Check the exact spelling (for example ETCUSDT)`);
-        throw Error(rows.msg || 'Exchange returned ' + response.status);
-      }
-      if (!Array.isArray(rows)) throw Error('Invalid exchange response');
-      if (token !== request) return;
-      candles = rows.filter(r => r[6] < Date.now()).map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] }));
-      if (!candles.length) throw Error(`No closed candles available for ${symbol}`);
+      await refreshMarket(symbol, token);
+      return;
     } else if (source === 'csv') {
       if (!imported) throw Error('Import candles first.');
       candles = imported.rows;
@@ -80,8 +134,7 @@ async function load() {
     analysis = analyzeCandles(candles, { htfFactor, htfLabel });
     render();
     $('message').textContent = source === 'demo' ? 'Sample candles are simulated and do not represent current market prices.'
-      : source === 'csv' ? `Imported ${imported.name}. Latest closed candle: ${new Date(candles.at(-1).t).toISOString()}. Verify contract and timeframe before use.`
-      : `Binance USDⓈ-M · Snapshot fetched ${new Date().toLocaleTimeString()} · Latest closed candle ${new Date(candles.at(-1).t).toISOString()} · Refresh manually.`;
+      : `Imported ${imported.name}. Latest closed candle: ${new Date(candles.at(-1).t).toISOString()}. Verify contract and timeframe before use.`;
     // Replay runs after first paint so the desk stays responsive.
     $('backtest').innerHTML = '<p class="pad">Replaying rules on history…</p>';
     setTimeout(() => { if (token !== request) return; try { backtest = walkForward(candles); } catch { backtest = null; } renderBacktest(); }, 30);
@@ -388,6 +441,7 @@ $('guideButton').onclick = () => view('guide');
 $('analyze').onclick = load;
 $('contract').oninput = () => {
   ++request;
+  clearTimeout(marketTimer);
   const s = normalizeSymbol($('contract').value);
   if ($('dataMode').value !== 'csv') $('dataMode').value = sampleBases[s] && $('dataMode').value === 'demo' ? 'demo' : 'live';
   $('analyze').disabled = false; $('analyze').textContent = 'Analyze market';
@@ -398,7 +452,7 @@ $('dataMode').onchange = load;
 document.querySelectorAll('[data-tf]').forEach(b => b.onclick = () => {
   tf = b.dataset.tf;
   document.querySelectorAll('[data-tf]').forEach(x => x.classList.toggle('selected', x === b));
-  if ($('dataMode').value === 'csv') $('dataMode').value = 'demo';
+  if ($('dataMode').value === 'csv') $('dataMode').value = 'live';
   load();
 });
 document.querySelectorAll('[data-bars]').forEach(b => b.onclick = () => {
@@ -447,4 +501,5 @@ $('file').onchange = async e => {
 $('library').innerHTML = definitions.map(([n, d]) => `<article class="panel"><h2>${n}</h2><p>${d}</p></article>`).join('');
 $('factorLibrary').innerHTML = `<table><thead><tr><th>Factor</th><th>Weight</th><th>Rule</th></tr></thead><tbody>${factorDocs.map(([n, w, d]) => `<tr><td>${n}</td><td>${w}</td><td>${d}</td></tr>`).join('')}</tbody></table>`;
 renderSaved();
+$('dataMode').value = 'live';
 load();
